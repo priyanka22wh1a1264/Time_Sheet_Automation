@@ -1,0 +1,19 @@
+# --- real data: never commit employee / timesheet files ---
+data/
+output/
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+
+# --- python ---
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# --- editor / OS ---
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -1,0 +1,9 @@
+# Timesheet Reporting Automation - dependencies
+#
+# Only openpyxl is needed. It is PURE PYTHON (no compiled binaries), so it runs
+# on locked-down corporate machines where pandas/numpy are blocked by an
+# Application Control policy.
+#
+# Install with:   python -m pip install -r requirements.txt
+
+openpyxl>=3.1
