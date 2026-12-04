@@ -1,3 +1,4 @@
+
 # Timesheet Reporting Automation
 
 Replaces the manual XLOOKUP + pivot-table process. Reads four Excel files,
@@ -93,3 +94,4 @@ never guesses.
 pandas is intentionally **not** used. On this environment its compiled libraries
 are blocked by a Windows Application Control policy. openpyxl is pure Python and
 produces the identical result, with no IT approval needed to deploy.
+
