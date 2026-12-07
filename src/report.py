@@ -9,7 +9,7 @@ import os
 from collections import Counter, defaultdict
 
 from src import config
-from src.loaders import load_table, load_reference, norm
+from src.loaders import load_table, load_reference, norm, week_key
 from src.lookups import build_lookup, lookup, classify, build_name_lookup, name_lookup
 
 
@@ -75,6 +75,9 @@ def build_report(paths=None, reference_path=None):
     i_proj = ts.col(tcol["project_number"])
     i_stat = ts.col(tcol["status"])
     i_name = ts.col(tcol["name"])
+    # Period_Start_Date is used to match a row to the previous report per week.
+    # Optional: if the column is absent, per-row matching falls back gracefully.
+    i_week = ts.col_opt("Period_Start_Date", "Period Start Date")
 
     # --- build lookups (XLOOKUP equivalents) --------------------------------
     hc, pcc, sc = config.COLUMNS["hrfeed"], config.COLUMNS["projectcodes"], config.COLUMNS["spoc"]
@@ -104,49 +107,78 @@ def build_report(paths=None, reference_path=None):
         if config.ONLY_PROJECTS_IN_MASTER and proj_label == NA:
             data.skipped_unknown_project += 1
             continue
-        hr_status  = lookup(lk_hr_status, ggid)
-        service    = lookup(lk_hr_sl, ggid)
-        ol_name    = lookup(lk_hr_ol, ggid)
-        # a blank OL cell in the HR feed reads as None -> treat as not-found
-        if ol_name is None or norm(ol_name) == "":
-            ol_name = NA
-        spoc_name  = NA   # derived from the OL below, after any reference fill
-        bucket     = classify(stat)
+        # --- live values from THIS month's files ----------------------------
+        hr_status_live = lookup(lk_hr_status, ggid)
+        service_live   = lookup(lk_hr_sl, ggid)
+        ol_live        = lookup(lk_hr_ol, ggid)
+        if ol_live is None or norm(ol_live) == "":
+            ol_live = NA        # a blank Product Lead reads as not-found
+        bucket = classify(stat)
 
-        # --- fill any gap from the reference file (previous report) ---------
-        # Only fills a value that is still #N/A; never overwrites a live match.
-        ref_entry = reference.get(norm(ggid)) if reference else None
-        filled = []
+        # --- previous-report lookups: per ROW (by GGID + week), then per GGID
+        wk = week_key(r[i_week]) if (i_week is not None and i_week < len(r)) else ""
+        row_entry  = reference.take_row(ggid, wk) if reference else None
+        ggid_entry = reference.get(ggid)          if reference else None
 
-        def _fill(current, key, label):
-            if ref_entry and current == NA:
-                rv = ref_entry.get(key)
-                if rv is not None and norm(rv) != "" and norm(rv) != norm(NA):
-                    filled.append(label)
-                    return rv
-            return current
+        def _ref(entry, key):
+            """A real (non-blank, non-#N/A) value from a reference entry, or None."""
+            v = entry.get(key) if entry else None
+            if v is not None and norm(v) != "" and norm(v) != norm(NA):
+                return v
+            return None
 
-        proj_label = _fill(proj_label, "project_label", "Project Codes")
-        hr_status  = _fill(hr_status,  "hr_status",     "HR Feed status")
-        service    = _fill(service,    "service_line",  "Service Line")
-        ol_name    = _fill(ol_name,    "ol_name",       "OL")
+        # OL: prefer this row's value from the previous report (carries a
+        # person's week-by-week lead and any manual fix); then, as the running
+        # master, their per-GGID previous value; finally the live Product Lead.
+        ol_from_ref = _ref(row_entry, "ol_name")
+        if ol_from_ref is None:
+            if config.PREVIOUS_REPORT_IS_OL_MASTER:
+                ol_from_ref = _ref(ggid_entry, "ol_name")   # carry a person forward
+            elif ol_live == NA:
+                ol_from_ref = _ref(ggid_entry, "ol_name")   # gap-fill only
+        ol_name = ol_from_ref if ol_from_ref is not None else ol_live
+        ol_from_prev = ol_from_ref is not None
 
-        # SPOC is derived from the OL: use the SPOC file's mapping, and if the
-        # OL has no mapping there, the SPOC defaults to the OL's own name
-        # (matches the manual process, e.g. Ish Kapoor -> Ish Kapoor).
-        if ol_name != NA:
+        # SPOC: a per-row (then per-GGID) SPOC from the previous report wins - it
+        # carries manual splits such as a lead's people shared across two SPOCs.
+        # Otherwise derive it from the OL via the SPOC file (defaulting to the
+        # OL's own name when the SPOC file has no mapping).
+        spoc_from_ref = _ref(row_entry, "spoc_name")
+        if spoc_from_ref is None and ol_from_prev:
+            spoc_from_ref = _ref(ggid_entry, "spoc_name")
+        if spoc_from_ref is not None:
+            spoc_name = spoc_from_ref
+        elif ol_name != NA:
             mapped = name_lookup(lk_spoc, ol_name)
             spoc_name = mapped if mapped != NA else ol_name
+        else:
+            spoc_name = NA
+
+        # Other fields: use the live value, filling a blank from the previous
+        # report (per GGID) so recovered people still carry project / service.
+        proj_label = proj_label if proj_label != NA else (_ref(ggid_entry, "project_label") or NA)
+        hr_status  = hr_status_live if hr_status_live != NA else (_ref(ggid_entry, "hr_status") or NA)
+        service    = service_live   if service_live   != NA else (_ref(ggid_entry, "service_line") or NA)
 
         # "check with HR feed" = Active?  Pivots count active employees only.
-        is_active = norm(hr_status) == norm(config.HR_ACTIVE_VALUE)
-        source = "Filled from previous report" if filled else "Live"
+        is_active = norm(hr_status_live) == norm(config.HR_ACTIVE_VALUE)
 
-        # A row filled from the previous report is a person we vouched for last
-        # month; count it in the pivots as long as it now has a valid OL, even
-        # if the HR feed still has no "Active" status for it (e.g. Vikas).
-        in_pivot = (is_active or not config.PIVOT_ACTIVE_ONLY
-                    or (bool(filled) and ol_name != NA))
+        # A person NOT in this month's HR feed but present in the previous report
+        # (so we carried an OL for them) is still counted - new joiners / manual
+        # entries not yet in the feed. People IN the feed but not Active (paid
+        # leave, transfer out) are NOT recovered - they stay excluded.
+        recovered = (hr_status_live == NA) and (ggid_entry is not None) and (ol_name != NA)
+        filled = ["from previous report"] if recovered else []
+        source = "Filled from previous report" if recovered else "Live"
+
+        # Who is counted in the pivots / summary:
+        #   1. Active employees (per the HR feed "Status").
+        #   2. Recovered people (not in the feed, but in the previous report).
+        #   3. Everyone else - paid leave, transfer out, etc. -> excluded.
+        # A row with no OL at all cannot be placed under a lead, so (when
+        # config.EXCLUDE_BLANK_OL) it is left out of the pivots and flagged.
+        in_scope = (is_active or recovered or not config.PIVOT_ACTIVE_ONLY)
+        in_pivot = in_scope and (ol_name != NA or not config.EXCLUDE_BLANK_OL)
 
         data.enriched.append({
             "row": r,
@@ -183,18 +215,22 @@ def build_report(paths=None, reference_path=None):
         # A gap filled from the previous report (so the row now has a valid OL
         # and is counted in the pivots) is no longer flagged as an issue.
         reasons, affects = [], []
-        if not in_pivot:
-            if hr_status == NA:
-                reasons.append("GGID not found in HR Feed")
-                affects.append("Excluded from both pivots (not in HR feed)")
-        else:
-            # row IS counted - flag only a gap that makes it show as #N/A
-            if ol_name == NA:
-                reasons.append("OL (Product Lead) is blank in HR Feed")
+        if ol_name == NA and in_scope:
+            # would be counted, but has no lead to group under
+            reasons.append("OL (Product Lead) is blank, and GGID not in the previous report")
+            if in_pivot:
                 affects.append("Shows as #N/A in By OL and By SPOC")
-            elif spoc_name == NA:
-                reasons.append(f"OL '{ol_name}' has no match in the SPOC file")
-                affects.append("Shows as #N/A in By SPOC")
+            else:
+                affects.append("Excluded from the pivots (no OL to group under)")
+        elif not in_scope:
+            if hr_status == NA:
+                reasons.append("GGID not found in HR Feed or previous report")
+                affects.append("Excluded from both pivots (not in HR feed)")
+            # present in the feed but not Active (paid leave / transfer out):
+            # intentionally excluded, not a data issue
+        elif spoc_name == NA:
+            reasons.append(f"OL '{ol_name}' has no match in the SPOC file")
+            affects.append("Shows as #N/A in By SPOC")
         if proj_label == NA:
             reasons.append("Project number not found in Project Codes")
             affects.append("Blank Project Codes in Enriched sheet")

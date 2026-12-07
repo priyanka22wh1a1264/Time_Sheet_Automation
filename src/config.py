@@ -103,3 +103,24 @@ PIVOT_ACTIVE_ONLY = True
 # written to the Enriched sheet. This mirrors the manual process exactly.
 # Set False to keep everyone regardless of project.
 ONLY_PROJECTS_IN_MASTER = True
+
+# --- OL grouping source -----------------------------------------------------
+# The By OL / By SPOC pivots group each person under a "lead" (OL). A person's
+# OL can come from two places: the live HR-feed "Product Lead", or the previous
+# report (last month's curated grouping).
+#
+# When True, the previous report is the MASTER for OL: if a person appears in
+# it, their OL is carried forward from there and the live Product Lead is
+# ignored. This keeps the grouping stable month-to-month and matches the manual
+# process - e.g. people a reorg moved to a new Product Lead are still reported
+# under last month's lead until the master (previous report) is updated. People
+# NOT in the previous report fall back to the live HR-feed Product Lead.
+# When False, the live Product Lead wins and the previous report only fills a
+# blank OL (gap-fill only).
+PREVIOUS_REPORT_IS_OL_MASTER = True
+
+# Active employees whose OL ends up blank (#N/A - not in the HR feed and not in
+# the previous report) cannot be placed under any lead. When True they are left
+# OUT of the pivots (and still flagged as a data issue) instead of appearing as
+# an "#N/A" row. Matches the manual process.
+EXCLUDE_BLANK_OL = True

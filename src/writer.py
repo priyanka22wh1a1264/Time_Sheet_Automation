@@ -84,8 +84,7 @@ def _pivot_block(ws, title, name_label, pivot, buckets):
     ws.append([name_label] + buckets + ["Grand Total"])
     _style_header_row(ws, ws.max_row, len(buckets) + 2)
 
-    rows_sorted = sorted(pivot.items(),
-                         key=lambda kv: sum(kv[1].values()), reverse=True)
+    rows_sorted = sorted(pivot.items(), key=lambda kv: str(kv[0]).lower())
     col_totals = {b: 0 for b in buckets}
     grand = 0
     for name, counter in rows_sorted:

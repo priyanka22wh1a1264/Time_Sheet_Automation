@@ -26,6 +26,13 @@ from src.writer import write_report
 
 HOST, PORT = "127.0.0.1", 8000
 
+
+class _FileBusy(Exception):
+    """Raised when an Excel file can't be written because it is open/locked."""
+    def __init__(self, name):
+        super().__init__(name)
+        self.name = name
+
 # file_key -> (label, config file name)
 UPLOAD_FIELDS = [
     ("timesheet",    "Timesheet"),
@@ -188,7 +195,7 @@ def _pivot_table(title, name_label, pivot, buckets, subtitle=None):
     col_totals = {b: 0 for b in buckets}
     grand = 0
     for name, counter in sorted(pivot.items(),
-                                key=lambda kv: sum(kv[1].values()), reverse=True):
+                                key=lambda kv: str(kv[0]).lower()):
         cells = ""
         for b in buckets:
             v = counter.get(b, 0)
@@ -326,24 +333,48 @@ class Handler(BaseHTTPRequestHandler):
 
         # save any provided files into data/ (monthly workflow: replace & keep)
         os.makedirs(config.DATA_DIR, exist_ok=True)
-        for key, _label in UPLOAD_FIELDS:
-            filename, content = uploaded.get(key, (None, b""))
-            if filename and content:
-                dest = os.path.join(config.DATA_DIR, config.FILES[key])
+
+        def _save(dest, content):
+            """Write an uploaded file, turning a Windows file-lock into a clear
+            message instead of a server traceback."""
+            try:
                 with open(dest, "wb") as f:
                     f.write(content)
-
-        # optional reference (previous report) - save if provided, else reuse
-        ref_filename, ref_content = uploaded.get("reference", (None, b""))
-        ref_dest = os.path.join(config.DATA_DIR, config.REFERENCE_FILE)
-        if ref_filename and ref_content:
-            with open(ref_dest, "wb") as f:
-                f.write(ref_content)
-        reference_path = ref_dest if os.path.exists(ref_dest) else None
+            except (PermissionError, OSError) as e:
+                raise _FileBusy(os.path.basename(dest)) from e
 
         try:
+            for key, _label in UPLOAD_FIELDS:
+                filename, content = uploaded.get(key, (None, b""))
+                if filename and content:
+                    _save(os.path.join(config.DATA_DIR, config.FILES[key]), content)
+
+            # optional reference (previous report) - save if provided, else reuse
+            ref_filename, ref_content = uploaded.get("reference", (None, b""))
+            ref_dest = os.path.join(config.DATA_DIR, config.REFERENCE_FILE)
+            if ref_filename and ref_content:
+                _save(ref_dest, ref_content)
+            reference_path = ref_dest if os.path.exists(ref_dest) else None
+
             data = build_report(reference_path=reference_path)
             out_path = write_report(data)
+        except _FileBusy as e:
+            body = ("<a class='back' href='/'>&larr; Back</a>"
+                    "<h1>A file is open in Excel</h1>"
+                    f"<div class='err'><p><b>{html.escape(e.name)}</b> could not be "
+                    "saved because it is open in Excel (or another program).</p>"
+                    "<p>Close that file and the generated report "
+                    "<b>Timesheet_Report.xlsx</b>, then click Generate again.</p></div>")
+            return self._send(200, _page("File in use", body))
+        except PermissionError as e:
+            # e.g. output/Timesheet_Report.xlsx itself is open
+            name = html.escape(os.path.basename(getattr(e, "filename", "") or "the report"))
+            body = ("<a class='back' href='/'>&larr; Back</a>"
+                    "<h1>A file is open in Excel</h1>"
+                    f"<div class='err'><p><b>{name}</b> is open in Excel (or another "
+                    "program) and could not be written.</p>"
+                    "<p>Close it and click Generate again.</p></div>")
+            return self._send(200, _page("File in use", body))
         except SystemExit as e:
             msg = html.escape(str(e))
             body = ("<a class='back' href='/'>&larr; Back</a><h1>Could not generate</h1>"

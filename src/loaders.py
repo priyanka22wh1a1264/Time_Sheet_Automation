@@ -71,6 +71,15 @@ class Table:
             )
         return self._index[key]
 
+    def col_opt(self, *header_names):
+        """Column index for the first header name present, or None.
+        Never raises - use for columns that may or may not be in the file."""
+        for header_name in header_names:
+            i = self._index.get(norm(header_name))
+            if i is not None:
+                return i
+        return None
+
 
 def load_table(path, signature):
     """Convenience wrapper returning a Table."""
@@ -78,25 +87,33 @@ def load_table(path, signature):
 
 
 # ---------------------------------------------------------------------------
-# Optional reference file (a previously generated report)
+# Optional reference file (a previously generated report), read PER ROW
 # ---------------------------------------------------------------------------
+#
+# The reference is a prior enriched report for the SAME pending data. It is the
+# "running master" for the OL / SPOC grouping: each timesheet row is matched to
+# it by GGID + week (Period_Start_Date), and that row's OL / SPOC are carried
+# forward - so a person can sit under different leads on different weeks, and any
+# manual correction in the reference survives. Where a row (or a whole person)
+# is not in the reference, the live HR-feed value is used instead.
+#
+# This reader is deliberately forgiving: a missing sheet, missing columns or a
+# different header all just mean "nothing to carry forward", never a crash, so a
+# run always completes on the live files alone.
 
-def _match_reference_header(rows, wanted, max_scan=8):
-    """Find the header row of a reference sheet and the column index of each
-    wanted field. Needs a GGID column plus at least one fillable field.
-    Returns {field: index, '_row': header_row_index} or None."""
-    for i in range(min(max_scan, len(rows))):
-        present = {norm(v): j for j, v in enumerate(rows[i]) if v is not None}
-        idx = {}
-        for field, names in wanted.items():
-            for nm in names:
-                if norm(nm) in present:
-                    idx[field] = present[norm(nm)]
-                    break
-        if "ggid" in idx and len(idx) >= 2:
-            idx["_row"] = i
-            return idx
-    return None
+# Each logical field and the header texts it may appear under (matched with
+# norm(), so case / spaces / underscores do not matter).
+_REF_COLUMNS = {
+    "ggid":           ["GGID", "GG ID"],
+    "period_start":   ["Period_Start_Date", "Period Start Date"],
+    "project_number": ["Primary_Project_Number", "Project Number", "Project_Number"],
+    "project_label":  ["Project_Codes", "Project codes", "Project code"],
+    "hr_status":      ["HR_Feed_Status", "Check with HR Feed", "Status"],
+    "service_line":   ["Service_Line", "ServiceLine", "Service Line"],
+    "ol_name":        ["OL_Name", "OL Name", "Product Lead"],
+    "spoc_name":      ["SPOC_Name", "SPOC names", "SPOC Name"],
+}
+_REF_FILLABLE = ("project_label", "hr_status", "service_line", "ol_name", "spoc_name")
 
 
 def _is_zero(v):
@@ -112,76 +129,143 @@ def _is_zero(v):
         return False
 
 
-def load_reference(path):
-    """Read a previously generated report and return a lookup
-        { normalised GGID -> {project_label, hr_status, service_line,
-                              ol_name, spoc_name} }
-    built from its "Enriched" sheet (the timesheet + the filled columns).
+def week_key(v):
+    """A stable key for a week from a Period_Start_Date cell (date or text)."""
+    if v is None:
+        return ""
+    try:
+        return v.date().isoformat()        # a real datetime from openpyxl
+    except AttributeError:
+        return norm(v)
 
-    Only real values are kept - blanks and "#N/A" are skipped - so the
-    reference can ever only ADD a missing value, never replace a good one.
 
-    Rows whose project code is 0 are ignored (people with no real project).
+class Reference:
+    """A previous report read for carrying OL / SPOC forward.
 
-    Returns (mapping, note). note is "" on success, else why nothing was read.
+    by_row  : {(ggid, week) -> [entry, ...]}  in file order, consumed per row.
+    by_ggid : {ggid -> entry}                 first row per GGID (fallback / recovery).
+    ggids   : every GGID present.
+    Each entry keeps only real values (blanks and '#N/A' are dropped).
     """
-    from src import config  # local import to avoid a circular import
 
-    wanted = {
-        "ggid":           ["GGID"],
-        "project_number": ["Primary_Project_Number", "Project code",
-                           "Project Number", "Project_Number"],
-        "project_label":  ["Project_Codes", "Project codes"],
-        "hr_status":      ["HR_Feed_Status", "Status"],
-        "service_line":   ["Service_Line", "Service Line"],
-        "ol_name":        ["OL_Name", "Product Lead"],
-        "spoc_name":      ["SPOC_Name", "SPOC names"],
-    }
-    fillable = ("project_label", "hr_status", "service_line", "ol_name", "spoc_name")
+    def __init__(self):
+        self.by_row = {}
+        self.by_ggid = {}
+        self.ggids = set()
+        self.has_week = False
+        self._cursor = {}
 
+    def __bool__(self):
+        return bool(self.by_ggid)
+
+    def get(self, ggid):
+        """Per-GGID entry (first row seen for that GGID), or None."""
+        return self.by_ggid.get(norm(ggid))
+
+    def take_row(self, ggid, wk):
+        """Next unused per-row entry for (ggid, week), consumed in order.
+        Returns None when there is no reference row for that key."""
+        key = (norm(ggid), wk)
+        lst = self.by_row.get(key)
+        if not lst:
+            return None
+        i = self._cursor.get(key, 0)
+        if i < len(lst):
+            self._cursor[key] = i + 1
+            return lst[i]
+        return lst[-1]      # more live rows than reference rows: reuse the last
+
+
+def _find_ref_header(rows, max_scan=10):
+    """Locate the header row and each known field's column index.
+    Needs GGID plus at least an OL or SPOC column. Returns (idx, row_i) or None."""
+    for i in range(min(max_scan, len(rows))):
+        present = {norm(v): j for j, v in enumerate(rows[i]) if v is not None}
+        idx = {}
+        for field, names in _REF_COLUMNS.items():
+            for nm in names:
+                if norm(nm) in present:
+                    idx[field] = present[norm(nm)]
+                    break
+        if "ggid" in idx and ("ol_name" in idx or "spoc_name" in idx):
+            return idx, i
+    return None
+
+
+def load_reference(path):
+    """Read a previous report into a Reference (per-row OL/SPOC carry-forward).
+
+    Returns (Reference, note). note is "" on success, else a short reason the
+    file could not be used. Never raises - a bad/odd file yields an empty
+    Reference so the run still completes on the live data alone.
+    """
+    from src import config  # local import avoids a circular import
+    NA = norm(config.NOT_FOUND)
+
+    ref = Reference()
     try:
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     except Exception as e:
-        return {}, f"could not open the reference file ({e})"
+        return ref, f"could not open the reference file ({e})"
 
     try:
-        # prefer a sheet literally named "Enriched", else any usable sheet
-        sheets = sorted(wb.worksheets,
-                        key=lambda s: 0 if norm(s.title) == "enriched" else 1)
-        for ws in sheets:
-            rows = [list(r) for r in ws.iter_rows(values_only=True)]
-            idx = _match_reference_header(rows, wanted)
-            if idx is None:
+        # Prefer a likely data sheet, but try each until one parses.
+        def rank(s):
+            t = norm(s.title)
+            if t == "enriched":
+                return 0
+            if "pending" in t:
+                return 1
+            return 2
+
+        for ws in sorted(wb.worksheets, key=rank):
+            try:
+                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            except Exception:
                 continue
-            out = {}
+            found = _find_ref_header(rows)
+            if not found:
+                continue
+            idx, hrow = found
+            g_i = idx["ggid"]
+            ps_i = idx.get("period_start")
             pn_i = idx.get("project_number")
             pl_i = idx.get("project_label")
-            for r in rows[idx["_row"] + 1:]:
-                gi = idx["ggid"]
-                g = r[gi] if gi < len(r) else None
+
+            for r in rows[hrow + 1:]:
+                g = r[g_i] if g_i < len(r) else None
                 if g is None or norm(g) == "":
                     continue
-
-                # skip rows whose project code is 0 (no real project)
-                pcode = None
-                if pn_i is not None and pn_i < len(r):
-                    pcode = r[pn_i]
+                # drop rows with no real project (project code 0), when we can tell
+                pcode = r[pn_i] if (pn_i is not None and pn_i < len(r)) else None
                 if (pcode is None or norm(pcode) == "") and pl_i is not None and pl_i < len(r):
                     pcode = r[pl_i]
                 if _is_zero(pcode):
                     continue
 
                 entry = {}
-                for field in fillable:
-                    i = idx.get(field)
-                    v = r[i] if (i is not None and i < len(r)) else None
-                    if (v is not None and norm(v) != ""
-                            and norm(v) != norm(config.NOT_FOUND)):
+                for field in _REF_FILLABLE:
+                    j = idx.get(field)
+                    v = r[j] if (j is not None and j < len(r)) else None
+                    if v is not None and norm(v) != "" and norm(v) != NA:
                         entry[field] = v
-                if entry:
-                    out.setdefault(norm(g), entry)
-            if out:
-                return out, ""
-        return {}, "no 'Enriched'-style sheet with a GGID column was found"
+                # Only rows that actually carry a lead (OL or SPOC) are useful:
+                # they are the enriched, in-scope rows. Skipping the rest keeps
+                # out-of-scope people out of the reference, so a stray status
+                # value can't mask a genuine "not in HR feed" issue.
+                if "ol_name" not in entry and "spoc_name" not in entry:
+                    continue
+
+                gg = norm(g)
+                wk = week_key(r[ps_i]) if (ps_i is not None and ps_i < len(r)) else ""
+                ref.by_row.setdefault((gg, wk), []).append(entry)
+                ref.by_ggid.setdefault(gg, entry)
+                ref.ggids.add(gg)
+                if wk:
+                    ref.has_week = True
+
+            if ref:
+                return ref, ""
+        return ref, "no sheet with a GGID column and an OL/SPOC column was found"
     finally:
         wb.close()
