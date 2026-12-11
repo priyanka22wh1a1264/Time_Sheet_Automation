@@ -247,7 +247,10 @@ def load_reference(path):
                 for field in _REF_FILLABLE:
                     j = idx.get(field)
                     v = r[j] if (j is not None and j < len(r)) else None
-                    if v is not None and norm(v) != "" and norm(v) != NA:
+                    # A 0 in these columns is a placeholder for "none" (no lead,
+                    # no status), not a real value - treat it like blank / #N/A.
+                    if (v is not None and norm(v) != "" and norm(v) != NA
+                            and not _is_zero(v)):
                         entry[field] = v
                 # Only rows that actually carry a lead (OL or SPOC) are useful:
                 # they are the enriched, in-scope rows. Skipping the rest keeps

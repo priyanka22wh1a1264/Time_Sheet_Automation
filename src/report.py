@@ -9,7 +9,7 @@ import os
 from collections import Counter, defaultdict
 
 from src import config
-from src.loaders import load_table, load_reference, norm, week_key
+from src.loaders import load_table, load_reference, norm, week_key, _is_zero
 from src.lookups import build_lookup, lookup, classify, build_name_lookup, name_lookup
 
 
@@ -111,8 +111,8 @@ def build_report(paths=None, reference_path=None):
         hr_status_live = lookup(lk_hr_status, ggid)
         service_live   = lookup(lk_hr_sl, ggid)
         ol_live        = lookup(lk_hr_ol, ggid)
-        if ol_live is None or norm(ol_live) == "":
-            ol_live = NA        # a blank Product Lead reads as not-found
+        if ol_live is None or norm(ol_live) == "" or _is_zero(ol_live):
+            ol_live = NA        # a blank or 0 Product Lead reads as not-found
         bucket = classify(stat)
 
         # --- previous-report lookups: per ROW (by GGID + week), then per GGID
@@ -160,24 +160,23 @@ def build_report(paths=None, reference_path=None):
         hr_status  = hr_status_live if hr_status_live != NA else (_ref(ggid_entry, "hr_status") or NA)
         service    = service_live   if service_live   != NA else (_ref(ggid_entry, "service_line") or NA)
 
-        # "check with HR feed" = Active?  Pivots count active employees only.
-        is_active = norm(hr_status_live) == norm(config.HR_ACTIVE_VALUE)
+        # Active check uses the EFFECTIVE HR-feed status: this month's feed, or,
+        # for someone not in it, the status carried in the previous report. Only
+        # Active people are counted - anyone "Transfer Out" / not Active in
+        # whichever source applies is excluded, even if an OL is still on file.
+        is_active = norm(hr_status) == norm(config.HR_ACTIVE_VALUE)
 
-        # A person NOT in this month's HR feed but present in the previous report
-        # (so we carried an OL for them) is still counted - new joiners / manual
-        # entries not yet in the feed. People IN the feed but not Active (paid
-        # leave, transfer out) are NOT recovered - they stay excluded.
-        recovered = (hr_status_live == NA) and (ggid_entry is not None) and (ol_name != NA)
+        # A person not in THIS month's feed but Active in the previous report
+        # (with an OL) is a recovered new joiner / manual entry - still counted.
+        recovered = (hr_status_live == NA and is_active
+                     and ggid_entry is not None and ol_name != NA)
         filled = ["from previous report"] if recovered else []
         source = "Filled from previous report" if recovered else "Live"
 
-        # Who is counted in the pivots / summary:
-        #   1. Active employees (per the HR feed "Status").
-        #   2. Recovered people (not in the feed, but in the previous report).
-        #   3. Everyone else - paid leave, transfer out, etc. -> excluded.
-        # A row with no OL at all cannot be placed under a lead, so (when
+        # Counted in the pivots / summary = Active (per the effective status).
+        # A row with no OL cannot be placed under a lead, so (when
         # config.EXCLUDE_BLANK_OL) it is left out of the pivots and flagged.
-        in_scope = (is_active or recovered or not config.PIVOT_ACTIVE_ONLY)
+        in_scope = (is_active or not config.PIVOT_ACTIVE_ONLY)
         in_pivot = in_scope and (ol_name != NA or not config.EXCLUDE_BLANK_OL)
 
         data.enriched.append({
